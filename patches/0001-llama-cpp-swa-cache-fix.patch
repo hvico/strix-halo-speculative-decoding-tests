@@ -1,0 +1,35 @@
+From cf887517d478c13c486411201e08ec026d11e100 Mon Sep 17 00:00:00 2001
+From: Horacio Vico <hvico@ingesol.uy>
+Date: Mon, 13 Apr 2026 12:07:21 -0300
+Subject: [PATCH] cherry-pick: server: ensure prompt caching for SWA models (PR
+ #21749)
+
+---
+ tools/server/server-context.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b31981c..d341545 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2344,7 +2344,7 @@ private:
+                             const auto n_swa = std::max(0, llama_model_n_swa(model));
+ 
+                             // the largest pos_min required for a checkpoint to be useful
+-                            const auto pos_min_thold = std::max(0, pos_next - n_swa);
++                            const auto pos_min_thold = params_base.swa_full ? 0 : std::max(0, pos_next - n_swa);
+ 
+                             if (n_past > 0 && n_past < slot.prompt.n_tokens()) {
+                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), slot.id);
+@@ -2396,7 +2396,7 @@ private:
+                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
+                                 }
+ 
+-                                if (pos_min >= pos_min_thold) {
++                                if (pos_min >= pos_min_thold && !params_base.swa_full) {
+                                     SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d, n_swa = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min, n_swa);
+ 
+                                     // search for a context checkpoint
+-- 
+2.43.0
+
