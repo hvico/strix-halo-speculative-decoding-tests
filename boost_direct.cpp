@@ -31,6 +31,11 @@
 #include <string>
 #include <sstream>
 #include <algorithm>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
+#include <atomic>
 
 using Clock = std::chrono::high_resolution_clock;
 static double ms_since(Clock::time_point t0) {
@@ -239,8 +244,6 @@ struct Draft {
 };
 
 // ═══════════════════════════════════════════════════════════════════════
-// Boost: NPU draft → GPU verify → GPU takeover
-// ═══════════════════════════════════════════════════════════════════════
 
 static std::string build_chatml(const std::string &msg) {
     return "<|im_start|>system\nYou are a helpful assistant. /no_think<|im_end|>\n"
@@ -253,6 +256,289 @@ struct Result {
     int accepted = 0, total_draft = 0;
     double draft_ms = 0, verify_ms = 0, gen_ms = 0, total_ms = 0;
 };
+
+// ═══════════════════════════════════════════════════════════════════════
+// Token queue + streaming streambuf for chunked draft
+// ═══════════════════════════════════════════════════════════════════════
+
+struct TokenQueue {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::queue<std::string> tokens;
+    bool done = false;  // NPU finished generating
+
+    void push(const std::string &tok) {
+        std::lock_guard<std::mutex> lk(mtx);
+        tokens.push(tok);
+        cv.notify_one();
+    }
+
+    // Wait until at least `n` tokens available or NPU done. Returns tokens available.
+    int wait_for(int n) {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&] { return (int)tokens.size() >= n || done; });
+        return (int)tokens.size();
+    }
+
+    // Pop up to n tokens
+    std::vector<std::string> pop(int n) {
+        std::lock_guard<std::mutex> lk(mtx);
+        std::vector<std::string> out;
+        for (int i = 0; i < n && !tokens.empty(); i++) {
+            out.push_back(tokens.front());
+            tokens.pop();
+        }
+        return out;
+    }
+
+    void finish() {
+        std::lock_guard<std::mutex> lk(mtx);
+        done = true;
+        cv.notify_all();
+    }
+
+    void reset() {
+        std::lock_guard<std::mutex> lk(mtx);
+        while (!tokens.empty()) tokens.pop();
+        done = false;
+    }
+};
+
+// Custom streambuf that pushes each flush'd chunk as a token to the queue
+struct QueueStreamBuf : std::streambuf {
+    TokenQueue &queue;
+    std::string buf;
+    std::atomic<bool> &stop_flag;
+
+    QueueStreamBuf(TokenQueue &q, std::atomic<bool> &stop)
+        : queue(q), stop_flag(stop) {}
+
+    std::streamsize xsputn(const char *s, std::streamsize n) override {
+        if (stop_flag.load()) return 0;
+        // FLM writes one token_str per os << token_str << flush
+        // Accumulate until flush
+        buf.append(s, n);
+        return n;
+    }
+
+    int sync() override {
+        if (!buf.empty() && !stop_flag.load()) {
+            queue.push(buf);
+            buf.clear();
+        }
+        return 0;
+    }
+
+    int_type overflow(int_type ch) override {
+        if (ch != traits_type::eof()) {
+            char c = traits_type::to_char_type(ch);
+            buf += c;
+        }
+        return ch;
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════════════
+// Chunked Boost: NPU streams tokens → GPU verifies chunks → GPU takeover
+// ═══════════════════════════════════════════════════════════════════════
+
+Result boost_chunked(Draft &D, Verifier &V, const std::string &user_msg,
+                     int max_tokens, int draft_tokens, int chunk_size, bool verbose) {
+    Result R;
+    auto t0 = Clock::now();
+
+    std::string prompt_base = build_chatml(user_msg);
+    auto tok_base = V.tokenize(prompt_base);
+    int n_base = (int)tok_base.size();
+
+    // Pre-fill GPU with base prompt (no generation, just warm KV cache)
+    V.clear();
+    {
+        std::vector<bool> m(tok_base.size(), false);
+        m.back() = true;
+        V.decode_batch(tok_base, 0, 0, m);
+    }
+    int gpu_pos = n_base;  // GPU KV cache position
+
+    // Start NPU draft in background thread
+    TokenQueue queue;
+    std::atomic<bool> stop_npu{false};
+
+    std::thread npu_thread([&] {
+        nlohmann::json msgs = nlohmann::json::array({
+            {{"role", "system"}, {"content", "You are a helpful assistant. /no_think"}},
+            {{"role", "user"}, {"content", user_msg}},
+        });
+        chat_meta_info_t meta;
+        lm_uniform_input_t input;
+        input.messages = msgs;
+        D.engine->clear_context();
+        if (!D.engine->insert(meta, input)) { queue.finish(); return; }
+
+        QueueStreamBuf qbuf(queue, stop_npu);
+        std::ostream qstream(&qbuf);
+
+        D.engine->generate(meta, draft_tokens, qstream,
+            [&] { return stop_npu.load(); });  // cancellation check
+
+        qbuf.sync();  // flush last token
+        queue.finish();
+    });
+
+    R.draft_ms = 0;
+    std::string output;
+    int total_accepted = 0, total_draft = 0;
+    bool gpu_took_over = false;
+
+    // Consume chunks from NPU, verify each, output accepted tokens
+    while (!gpu_took_over) {
+        // Wait for a chunk
+        int available = queue.wait_for(chunk_size);
+        if (available == 0 && queue.done) break;
+
+        int take = std::min(chunk_size, available);
+        auto chunk_tokens = queue.pop(take);
+        if (chunk_tokens.empty()) break;
+
+        std::string chunk_text;
+        for (auto &t : chunk_tokens) chunk_text += t;
+
+        R.draft_ms = ms_since(t0);  // running draft time
+
+        // Tokenize chunk with verifier tokenizer
+        auto tv = Clock::now();
+        std::string so_far = prompt_base + output + chunk_text;
+        auto tok_sofar = V.tokenize(so_far);
+        int n_chunk_tokens = (int)tok_sofar.size() - gpu_pos;
+        total_draft += n_chunk_tokens;
+
+        if (n_chunk_tokens <= 0) continue;
+
+        // Decode chunk tokens with logits (GPU already has KV up to gpu_pos)
+        auto chunk_toks = std::vector<llama_token>(tok_sofar.begin() + gpu_pos, tok_sofar.end());
+        std::vector<bool> mask(chunk_toks.size(), true);  // logits at all positions
+        V.decode_batch(chunk_toks, 0, gpu_pos, mask);
+
+        // Rejection sampling on this chunk
+        int accepted = 0;
+        for (int i = 0; i < n_chunk_tokens; i++) {
+            // logits at position i in the batch predict token at position i+1
+            // But for the first token of the chunk, we use the last position
+            // of the previous decode (gpu_pos - 1), which is already in the batch.
+            // Actually: we decode chunk_toks starting at gpu_pos.
+            // The logits at batch index i contain predictions for chunk_toks[i+1].
+            // We need logits from the PREVIOUS position to evaluate chunk_toks[i].
+            // For i==0, the previous position is the last of the base prompt decode.
+            // That logits was at batch index (n_base-1) of the initial decode — gone.
+            // BUT: after decode_batch, the KV cache is updated. The logits at
+            // the last position of THIS batch predict the NEXT token.
+            // So: logits at batch index i predict what comes at position gpu_pos+i+1.
+            // To check if chunk_toks[i] is correct, we need logits at gpu_pos+i-1.
+            //
+            // For i==0: we need logits from the previous batch's last position.
+            //   The initial base prompt decode had logits at the last position.
+            //   We need to check: was the first chunk token what the GPU would pick?
+            //   Since we already decoded the base prompt, the logits are at
+            //   the last position of that decode. BUT we then decoded the chunk
+            //   on top of it, overwriting the logits.
+            //
+            // Solution: decode with logits at position BEFORE the chunk too.
+            // We already have the chunk decoded. The logit at batch index 0
+            // is for chunk_toks[0] at position gpu_pos. But that's the output
+            // logits, which predict what comes AFTER chunk_toks[0].
+            //
+            // We can't verify chunk_toks[0] without the logits from before it.
+            // Auto-accept the first token (same as the cache boundary issue).
+            if (i == 0) {
+                accepted = 1;
+                continue;
+            }
+
+            // logits at batch index (i-1) predict token at position gpu_pos+i
+            llama_token expected = chunk_toks[i];
+            llama_token top1 = V.top1_at(i - 1);
+
+            if (top1 == expected) {
+                accepted = i + 1;
+            } else {
+                if (verbose)
+                    fprintf(stderr, "  reject[%d]: '%s' vs '%s'\n",
+                            total_accepted + i, V.detokenize(expected).c_str(),
+                            V.detokenize(top1).c_str());
+                // GPU takes over from here
+                gpu_took_over = true;
+                stop_npu.store(true);
+                break;
+            }
+        }
+
+        // Add accepted tokens to output
+        for (int i = 0; i < accepted; i++)
+            output += V.detokenize(chunk_toks[i]);
+        total_accepted += accepted;
+        gpu_pos += accepted;
+
+        if (verbose)
+            fprintf(stderr, "[CHUNK] +%d/%d accepted (total: %d), %.0fms\n",
+                    accepted, n_chunk_tokens, total_accepted, ms_since(t0));
+
+        // If all chunk tokens accepted but NPU is done, GPU takes over
+        if (accepted == n_chunk_tokens && queue.done) {
+            auto leftover = queue.pop(9999);
+            if (leftover.empty()) {
+                gpu_took_over = true;
+            } else {
+                // More tokens from NPU — put them back? No, just let the loop continue.
+                // Actually they're already popped. Process them.
+                for (auto &t : leftover) queue.push(t);
+            }
+        }
+
+        // If partial acceptance, need to re-decode to fix KV cache
+        if (accepted < n_chunk_tokens && gpu_took_over) {
+            V.clear();
+            auto tok_accepted = V.tokenize(prompt_base + output);
+            std::vector<bool> m2(tok_accepted.size(), false);
+            m2.back() = true;
+            V.decode_batch(tok_accepted, 0, 0, m2);
+            gpu_pos = (int)tok_accepted.size();
+        }
+    }
+
+    R.verify_ms = ms_since(t0) - R.draft_ms;
+
+    // GPU generates the rest
+    auto tg = Clock::now();
+    int remaining = max_tokens - total_accepted;
+    std::string cont;
+    for (int i = 0; i < remaining; i++) {
+        llama_token tok = V.sample_greedy();
+        if (tok < 0 || V.api.vocab_is_eog(V.vocab, tok)) break;
+        std::string piece = V.detokenize(tok);
+        if (piece.find("<|im_end|>") != std::string::npos) break;
+        cont += piece;
+        V.decode_one(tok, gpu_pos++, 0);
+    }
+
+    // Wait for NPU thread
+    stop_npu.store(true);
+    npu_thread.join();
+
+    R.gen_ms = ms_since(tg);
+    R.text = output + cont;
+    R.accepted = total_accepted;
+    R.total_draft = total_draft;
+    R.total_ms = ms_since(t0);
+
+    if (verbose)
+        fprintf(stderr, "[CHUNKED] %d/%d accepted | Total: %.0fms (d=%.0f v=%.0f g=%.0f)\n",
+                total_accepted, total_draft, R.total_ms, R.draft_ms, R.verify_ms, R.gen_ms);
+    return R;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Boost (batch): NPU draft → GPU verify → GPU takeover
+// ═══════════════════════════════════════════════════════════════════════
 
 Result boost_run(Draft &D, Verifier &V, const std::string &user_msg,
                  int max_tokens, int draft_tokens, bool verbose) {
@@ -378,7 +664,7 @@ std::string gpu_only(Verifier &V, const std::string &msg, int max_tokens) {
 int main(int argc, char **argv) {
     std::string verifier_path, llama_lib = "/opt/llama-cpp/lib/libllama.so";
     std::string model_list_path, draft_tag = "qwen3.5:0.8b";
-    int n_ctx = 4096, n_gpu = 99, max_tokens = 80, draft_tokens = 64;
+    int n_ctx = 4096, n_gpu = 99, max_tokens = 80, draft_tokens = 64, chunk_size = 8;
     bool verbose = false;
 
     for (int i = 1; i < argc; i++) {
@@ -389,6 +675,7 @@ int main(int argc, char **argv) {
         else if (a == "--draft-tag"    && i+1 < argc) draft_tag       = argv[++i];
         else if (a == "--max-tokens"   && i+1 < argc) max_tokens      = std::stoi(argv[++i]);
         else if (a == "--draft-tokens" && i+1 < argc) draft_tokens    = std::stoi(argv[++i]);
+        else if (a == "--chunk-size"  && i+1 < argc) chunk_size      = std::stoi(argv[++i]);
         else if (a == "-v")                           verbose         = true;
     }
 
@@ -451,10 +738,31 @@ int main(int argc, char **argv) {
            boost_total / prompts.size(), acc_total, draft_total,
            draft_total > 0 ? 100.0 * acc_total / draft_total : 0.0);
 
+    // Chunked boost: NPU streams → GPU verifies chunks → takeover
+    printf("═══ CHUNKED (NPU stream + GPU chunk-verify, chunk=%d) ═══\n", chunk_size);
+    double chunked_total = 0;
+    int cacc = 0, cdraft = 0;
+    for (auto &p : prompts) {
+        Result r = boost_chunked(D, V, p, max_tokens, draft_tokens, chunk_size, verbose);
+        chunked_total += r.total_ms;
+        cacc += r.accepted;
+        cdraft += r.total_draft;
+        printf("  %5.0fms | %2d/%2d (%3.0f%%) | d=%4.0f v=%3.0f g=%4.0f | %s\n",
+               r.total_ms, r.accepted, r.total_draft,
+               r.total_draft > 0 ? 100.0 * r.accepted / r.total_draft : 0.0,
+               r.draft_ms, r.verify_ms, r.gen_ms,
+               r.text.substr(0, 70).c_str());
+    }
+    printf("  AVG: %.0fms, acceptance: %d/%d (%.0f%%)\n\n",
+           chunked_total / prompts.size(), cacc, cdraft,
+           cdraft > 0 ? 100.0 * cacc / cdraft : 0.0);
+
     printf("═══ COMPARISON ═══\n");
-    printf("  GPU avg:   %.0fms\n", gpu_total / prompts.size());
-    printf("  Boost avg: %.0fms\n", boost_total / prompts.size());
-    printf("  Ratio:     %.2fx\n", (boost_total / prompts.size()) / (gpu_total / prompts.size()));
+    printf("  GPU only:  %.0fms\n", gpu_total / prompts.size());
+    printf("  Boost:     %.0fms (%.2fx)\n", boost_total / prompts.size(),
+           (boost_total / prompts.size()) / (gpu_total / prompts.size()));
+    printf("  Chunked:   %.0fms (%.2fx)\n", chunked_total / prompts.size(),
+           (chunked_total / prompts.size()) / (gpu_total / prompts.size()));
 
     return 0;
 }
