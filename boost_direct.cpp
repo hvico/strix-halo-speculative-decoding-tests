@@ -351,16 +351,7 @@ Result boost_chunked(Draft &D, Verifier &V, const std::string &user_msg,
     auto tok_base = V.tokenize(prompt_base);
     int n_base = (int)tok_base.size();
 
-    // Pre-fill GPU with base prompt (no generation, just warm KV cache)
-    V.clear();
-    {
-        std::vector<bool> m(tok_base.size(), false);
-        m.back() = true;
-        V.decode_batch(tok_base, 0, 0, m);
-    }
-    int gpu_pos = n_base;  // GPU KV cache position
-
-    // Start NPU draft in background thread
+    // Start NPU draft FIRST (it takes ~700ms for first chunk)
     TokenQueue queue;
     std::atomic<bool> stop_npu{false};
 
@@ -387,6 +378,18 @@ Result boost_chunked(Draft &D, Verifier &V, const std::string &user_msg,
 
     R.draft_ms = 0;
     std::string output;
+    // GPU warmup runs IN PARALLEL with NPU draft generation.
+    // While NPU is generating the first chunk (~700ms), GPU pre-fills the
+    // conversation prompt into its KV cache. By the time the first chunk
+    // arrives, GPU is ready to verify immediately.
+    V.clear();
+    {
+        std::vector<bool> m(tok_base.size(), false);
+        m.back() = true;
+        V.decode_batch(tok_base, 0, 0, m);
+    }
+    int gpu_pos = n_base;
+
     int total_accepted = 0, total_draft = 0;
     bool gpu_took_over = false;
 
