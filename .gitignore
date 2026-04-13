@@ -3,3 +3,4 @@ __pycache__/
 llama.cpp/
 *.log
 .env
+boost_native

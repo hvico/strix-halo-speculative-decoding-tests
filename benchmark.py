@@ -29,7 +29,7 @@ async def main():
     engine = SpeculativeEngine(cfg)
     await engine.start()
 
-    modes = ["gpu", "npu", "pipeline", "speculative"]
+    modes = ["gpu", "npu", "pipeline", "speculative", "boost"]
     results = {m: [] for m in modes}
 
     for mode in modes:

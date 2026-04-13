@@ -502,6 +502,176 @@ class SpeculativeEngine:
             "mode": "speculative",
         }
 
+    # ── Boost mode: NPU kickstart + GPU takeover ──────────────────────
+
+    async def _boost_generate(self, messages: list, max_tokens: int) -> dict:
+        """
+        NPU-boosted generation with verified quality:
+        1. NPU drafts a short burst while GPU warms up (parallel)
+        2. GPU verifies the burst via echo+logprobs
+        3. Verified tokens become the response prefix
+        4. GPU generates the rest — pure GPU, no more NPU
+
+        Result: TTFT close to NPU speed, quality identical to GPU.
+        """
+        t0 = time.perf_counter()
+
+        # How many tokens the NPU should draft — keep it short for fast TTFT
+        burst_tokens = min(max_tokens, self.config.draft_tokens)
+
+        # Step 1: PARALLEL — NPU drafts + GPU warms the base prompt
+        async def _gpu_warmup():
+            prompt_base = self._build_chatml_prompt(messages, assistant_prefix="")
+            try:
+                await self._session.post(
+                    f"{self.config.verifier_url}/v1/completions",
+                    json={"prompt": prompt_base, "n_predict": 0,
+                          "cache_prompt": True, "stream": False})
+            except Exception:
+                pass
+
+        t_draft_start = time.perf_counter()
+        draft_task = asyncio.create_task(self._draft_generate(messages, burst_tokens))
+        warmup_task = asyncio.create_task(_gpu_warmup())
+
+        draft = await draft_task
+        t_draft = (time.perf_counter() - t_draft_start) * 1000
+        try:
+            await warmup_task
+        except Exception:
+            pass
+
+        draft_text = draft["content"]
+        draft_logprobs = draft["logprobs"]
+        n_draft = len(draft_logprobs)
+
+        if self.config.verbose:
+            self.log.info(f"[BOOST] NPU burst: {n_draft} tokens in {t_draft:.0f}ms")
+
+        if n_draft == 0:
+            text = await self._gpu_generate(messages, max_tokens)
+            return {"text": text, "mode": "boost_fallback",
+                    "total_ms": (time.perf_counter() - t0) * 1000}
+
+        # Step 2: SINGLE GPU call — verify draft + generate continuation
+        # echo=true gives us logprobs for the draft tokens AND n_predict
+        # generates the continuation, all in one forward pass + decode.
+        t_gpu_start = time.perf_counter()
+        remaining = max(0, max_tokens - n_draft)
+
+        prompt_base = self._build_chatml_prompt(messages, assistant_prefix="")
+        prompt_full = self._build_chatml_prompt(messages, assistant_prefix=draft_text)
+        tokens_base, tokens_full = await asyncio.gather(
+            self._tokenize(prompt_base), self._tokenize(prompt_full))
+        n_base = len(tokens_base)
+        n_draft_verifier = len(tokens_full) - n_base
+
+        payload = {
+            "prompt": prompt_full,
+            "n_predict": remaining,
+            "temperature": self.config.temperature,
+            "top_p": self.config.top_p,
+            "echo": True,
+            "logprobs": self.config.logprobs_n,
+            "cache_prompt": True,
+            "stream": False,
+        }
+        async with self._session.post(
+            f"{self.config.verifier_url}/v1/completions", json=payload
+        ) as resp:
+            data = await resp.json()
+
+        choice = data["choices"][0]
+        logprobs_data = choice.get("logprobs") or {}
+        usage = data.get("usage", {})
+        cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+
+        verifier_tokens = logprobs_data.get("tokens", [])
+        verifier_logprobs = logprobs_data.get("token_logprobs", [])
+        verifier_top = logprobs_data.get("top_logprobs", [])
+
+        # Draft position in echo (adjusted for cached tokens)
+        draft_start_idx = max(0, n_base - cached)
+        t_gpu = (time.perf_counter() - t_gpu_start) * 1000
+
+        if self.config.verbose:
+            self.log.info(f"[BOOST] GPU verify+gen: {t_gpu:.0f}ms, draft_start={draft_start_idx}, n_draft_v={n_draft_verifier}")
+
+        # Step 3: Rejection sampling — accept verified prefix
+        accepted_v = 0
+        if draft_start_idx >= 0:
+            for i in range(n_draft_verifier):
+                v_idx = draft_start_idx + i
+                if v_idx >= len(verifier_logprobs) or verifier_logprobs[v_idx] is None:
+                    if i == 0:
+                        accepted_v = 1
+                        continue
+                    break
+                v_token = verifier_tokens[v_idx] if v_idx < len(verifier_tokens) else ""
+                v_top = verifier_top[v_idx] if v_idx < len(verifier_top) and verifier_top[v_idx] else {}
+                if v_top:
+                    top1 = max(v_top, key=v_top.get)
+                    if top1 == v_token:
+                        accepted_v = i + 1
+                    else:
+                        break
+                else:
+                    accepted_v = i + 1
+            else:
+                accepted_v = n_draft_verifier
+
+        accepted_text = "".join(verifier_tokens[draft_start_idx:draft_start_idx + accepted_v]) if draft_start_idx >= 0 else ""
+
+        # Step 4: Get continuation
+        # If ALL draft accepted → continuation is already in the echo response (after draft tokens)
+        # If partial → GPU continuation is conditioned on wrong context, need fresh call
+        continuation = ""
+        t_extra = 0
+        if accepted_v == n_draft_verifier:
+            # All accepted — take continuation directly from the echo response
+            cont_start = draft_start_idx + n_draft_verifier
+            if cont_start < len(verifier_tokens):
+                continuation = "".join(verifier_tokens[cont_start:])
+                for eos in ["<|im_end|>", "<|endoftext|>", "</s>"]:
+                    if eos in continuation:
+                        continuation = continuation.split(eos)[0]
+        else:
+            # Partial — GPU takes over from the accepted prefix
+            t_extra_start = time.perf_counter()
+            prompt_cont = self._build_chatml_prompt(messages, assistant_prefix=accepted_text)
+            async with self._session.post(
+                f"{self.config.verifier_url}/v1/completions",
+                json={"prompt": prompt_cont, "n_predict": remaining,
+                      "temperature": self.config.temperature, "top_p": self.config.top_p,
+                      "cache_prompt": True, "stream": False}
+            ) as resp:
+                data_cont = await resp.json()
+            continuation = data_cont["choices"][0].get("text", "")
+            for eos in ["<|im_end|>", "<|endoftext|>", "</s>"]:
+                if eos in continuation:
+                    continuation = continuation.split(eos)[0]
+            t_extra = (time.perf_counter() - t_extra_start) * 1000
+
+        final_text = accepted_text + continuation
+        total_ms = (time.perf_counter() - t0) * 1000
+
+        if self.config.verbose:
+            self.log.info(
+                f"[BOOST] Accepted {accepted_v}/{n_draft_verifier} | "
+                f"Total: {total_ms:.0f}ms (draft={t_draft:.0f} gpu={t_gpu:.0f}"
+                f"{f' extra={t_extra:.0f}' if t_extra else ''})")
+
+        return {
+            "text": final_text,
+            "accepted": accepted_v,
+            "total_draft": n_draft_verifier,
+            "acceptance_rate": accepted_v / n_draft_verifier if n_draft_verifier > 0 else 0,
+            "draft_ms": t_draft,
+            "gpu_ms": t_gpu + t_extra,
+            "total_ms": total_ms,
+            "mode": "boost",
+        }
+
     # ── Main generation entry point ──────────────────────────────────
 
     async def generate(self, messages: list, max_tokens: int, mode: str = None) -> dict:
@@ -517,13 +687,10 @@ class SpeculativeEngine:
             return {"text": text, "mode": "pipeline"}
         elif mode == "speculative":
             return await self._speculative_generate(messages, max_tokens)
+        elif mode == "boost":
+            return await self._boost_generate(messages, max_tokens)
         elif mode == "auto":
-            # Short prompts → NPU only, longer → speculative
-            user_text = " ".join(m["content"] for m in messages if m["role"] == "user")
-            if len(user_text.split()) < 20 and max_tokens < 64:
-                text = await self._npu_generate(messages, max_tokens)
-                return {"text": text, "mode": "npu"}
-            return await self._speculative_generate(messages, max_tokens)
+            return await self._boost_generate(messages, max_tokens)
         else:
             return await self._speculative_generate(messages, max_tokens)
 
@@ -541,6 +708,7 @@ CORS = {
 MODE_MAP = {
     "speculative": "speculative",
     "strix-speculative": "speculative",
+    "boost": "boost",
     "pipeline": "pipeline",
     "npu": "npu",
     "gpu": "gpu",
