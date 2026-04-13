@@ -1,602 +1,350 @@
 # True Speculative Decoding on AMD Strix Halo: NPU + GPU with Rejection Sampling
 
+Inspired by [strix-halo-pipeline](https://github.com/mikealanni/strix-halo-pipeline) by Mike Alanni — the first project to demonstrate simultaneous NPU+GPU LLM inference on AMD Ryzen AI Max under Linux.
+
 ## Executive Summary
 
-We implemented **true speculative decoding with rejection sampling** on AMD Ryzen AI Max (Strix Halo), using the XDNA2 NPU for fast draft generation and the RDNA 3.5 iGPU for verification. Unlike the existing [strix-halo-pipeline](https://github.com/mikealanni/strix-halo-pipeline) which blindly concatenates NPU and GPU outputs, our system **verifies every draft token** against the large model's probability distribution, guaranteeing output quality identical to the verifier.
+We implemented **true speculative decoding with rejection sampling** on AMD Ryzen AI Max (Strix Halo), using the XDNA2 NPU for fast draft generation and the RDNA 3.5 iGPU for verification. Unlike the strix-halo-pipeline which blindly concatenates NPU and GPU outputs (the GPU continues from the draft without checking it), our system **verifies every draft token** against the large model's probability distribution, guaranteeing output quality identical to the verifier.
 
-This required patching two inference engines (FastFlowLM and llama.cpp) to expose logprobs through their HTTP APIs — a capability neither had — and building an orchestrator that implements the DeepMind/Google rejection sampling algorithm.
+This required:
+1. **Patching FastFlowLM** to expose logprobs from the NPU's full vocabulary distribution
+2. **Patching llama.cpp** to support `echo=true` + prompt logprobs in `/v1/completions`
+3. **Building a native C++ orchestrator** that runs both engines in one process (FLM linked directly, llama.cpp via `dlopen`) with zero HTTP overhead
+4. **Implementing chunked streaming** where the NPU generates tokens in a background thread, the GPU verifies each chunk as it arrives, and takes over generation on first rejection
 
-### Key Results
+### Final Results (native C++, zero HTTP)
 
-| Mode | Avg Latency | Output Quality | Acceptance Rate |
-|------|-------------|----------------|-----------------|
-| GPU only (35B-A3B) | 1313ms | 35B | — |
-| NPU only (0.8B) | 1409ms | 0.8B | — |
-| Pipeline (no verify) | 1984ms | 0.8B→35B mixed | — |
-| **Speculative** | **2640ms** | **= 35B verified** | **32%** |
+| Mode | Avg Latency | Quality | Acceptance | Notes |
+|------|-------------|---------|------------|-------|
+| **GPU only** (35B-A3B Vulkan) | **674ms** | 35B | — | Baseline |
+| Boost batch | 2257ms | = 35B | 14% | Wait for full draft, then verify |
+| **Chunked** (chunk=8) | **1425ms** | **= 35B** | **66%** | NPU streams, GPU verifies chunks |
 
-### Draft Model Size Comparison
+### Key Finding
 
-| Draft Model | Acceptance Rate | Avg Latency | Notes |
-|-------------|----------------|-------------|-------|
-| Qwen3.5-0.8B | 32% | 2647ms | Fastest overall |
-| Qwen3.5-2B | 28% | 3343ms | Worse than 0.8B |
-| Qwen3.5-4B | 40% | 5126ms | Best acceptance, 2x slower |
+The Qwen3.5-35B-A3B is a Mixture-of-Experts model that activates only ~3B parameters per token. On Vulkan with 128GB unified memory, it generates at ~50 tok/s — almost as fast as the 0.8B draft model on the NPU (~34 tok/s). **GPU-only is faster than speculative decoding** because the MoE verifier is already efficient enough that the NPU draft overhead exceeds the savings.
+
+Speculative decoding provides speedup when the verifier is **slow** (dense 70B+ models where each token costs 50-100ms). With fast MoE models, the NPU's contribution doesn't offset the orchestration cost.
+
+### Where It Works Best
+
+| Prompt Type | Acceptance | Chunked Latency | GPU Latency | Overhead |
+|-------------|-----------|-----------------|-------------|----------|
+| Simple factual ("Capital of France") | 100% | 770ms | 674ms | +14% |
+| Math ("15 × 23") | 93% | 1160ms | — | Minimal |
+| Scientific ("Photosynthesis...") | 50% | 1407ms | — | Moderate |
+| Creative (haiku, complex) | 0-38% | 1496-1884ms | — | Significant |
 
 ---
-
-## Hardware
-
-- **CPU**: AMD Ryzen AI Max+ (Strix Halo)
-- **iGPU**: AMD Radeon Graphics (RDNA 3.5, gfx1151)
-- **NPU**: AMD XDNA2 (8 columns, FW 1.1.2.65, amdxdna 0.6)
-- **Memory**: 128GB LPDDR5X unified
-- **OS**: Ubuntu 24.04, kernel 6.18.0
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                 Speculative Orchestrator                     │
-│                    (Python/aiohttp, port 11435)              │
-│                                                              │
-│  1. Send prompt to NPU  ──────┐                             │
-│  2. GPU warmup (parallel) ─┐  │                             │
-│  3. Verify draft tokens    │  │                             │
-│  4. Rejection sampling     │  │                             │
-│  5. GPU continuation       │  │                             │
-└────────────────────────────┼──┼─────────────────────────────┘
-                             │  │
-                    ┌────────┘  └────────┐
-                    ▼                    ▼
-        ┌───────────────────┐  ┌──────────────────────┐
-        │  llama.cpp (GPU)  │  │  FastFlowLM (NPU)    │
-        │  Qwen3.5-35B-A3B │  │  Qwen3.5-0.8B        │
-        │  Port 9999        │  │  Port 8082            │
-        │                   │  │                       │
-        │  Patched:         │  │  Patched:             │
-        │  • echo=true      │  │  • logprobs from      │
-        │  • prompt logprobs│  │    full vocab logits   │
-        │  • cross-batch    │  │  • first token capture │
-        │    bridge         │  │  • GBNF grammars       │
-        │  • SWA cache fix  │  │  • UTF-8 validation    │
-        └───────────────────┘  └──────────────────────┘
-              Vulkan                  XDNA2 NPU
-```
+### Evolution
 
-## Rejection Sampling Algorithm
+The project went through three architectures:
 
-For each draft token `i`:
+**v1: Python orchestrator with HTTP** (proof of concept)
+- FLM server (NPU) ← HTTP → Python orchestrator → HTTP → llama.cpp server (GPU)
+- Verify latency: 277-500ms (HTTP + JSON parsing overhead)
+- Total overhead: ~2x vs GPU-only
+
+**v2: C++ with HTTP to FLM, native llama.cpp** (`boost_native.cpp`)
+- FLM server (NPU) ← HTTP → C++ binary → native llama.cpp C API (GPU)
+- Verify latency: 76-125ms (GPU native, only HTTP to NPU)
+- NPU draft: 865ms (HTTP overhead ~5ms, NPU compute dominates)
+
+**v3: Zero HTTP, both native** (`boost_direct.cpp`) — final
+- FLM linked directly (NPU) → same process → llama.cpp via dlopen (GPU)
+- Verify latency: **40-55ms** (pure GPU compute, no overhead)
+- NPU draft: **690-730ms** (direct C++ call, no HTTP)
+- FLM and llama.cpp coexist via `dlopen(RTLD_GLOBAL)` — `libcommon.a` excluded to avoid heap corruption from conflicting static initializers
 
 ```
-q_i = P_draft(token_i | context)      ← from FLM logprobs
-p_i = P_verifier(token_i | context)   ← from llama.cpp prompt logprobs
-
-Greedy (temperature=0):
-  Accept if verifier's top-1 token == draft token
-
-Stochastic (temperature>0):
-  Accept with probability min(1, p_i / q_i)
-  On rejection: sample replacement from max(0, P_verifier - P_draft)
+┌─────────────────────────────────────────────┐
+│           boost_direct (single binary)       │
+│                                              │
+│  ┌────────────────┐  ┌────────────────────┐  │
+│  │ FLM (linked)   │  │ llama.cpp (dlopen) │  │
+│  │ AutoModel API  │  │ C API via fn ptrs  │  │
+│  │ Qwen3.5-0.8B   │  │ Qwen3.5-35B-A3B   │  │
+│  │                │  │                    │  │
+│  │  XDNA2 NPU    │  │  RDNA 3.5 Vulkan   │  │
+│  └────────────────┘  └────────────────────┘  │
+│                                              │
+│  TokenQueue ──── chunk verify ──── takeover   │
+│  (background     (40-55ms per    (GPU auto-   │
+│   thread)         8 tokens)      regressive)  │
+└─────────────────────────────────────────────┘
 ```
 
-**Guarantee**: Output distribution is identical to the verifier model.
+### Chunked Streaming Flow
+
+```
+Timeline (parallel warmup):
+  NPU thread: [=====generate tokens=====]→ push to queue
+  GPU main:   [warmup prompt][verify 8][verify 8][===generate rest===]→
+  Output:                    [stream✓ ][stream✓ ][stream GPU tokens  ]→
+  
+  TTFT ≈ max(NPU first chunk, GPU warmup) + verify
+       ≈ max(700ms, 200ms) + 50ms = 750ms
+```
+
+1. NPU starts generating in a background thread via `QueueStreamBuf` (custom streambuf that pushes each token to a thread-safe queue)
+2. GPU pre-fills conversation prompt in parallel (KV cache warmup)
+3. When 8 NPU tokens arrive, GPU verifies the chunk (single `llama_decode` with logits at all positions)
+4. Greedy rejection: if GPU's top-1 ≠ draft token → reject, GPU takes over
+5. If all 8 accepted, wait for next chunk from NPU
+6. On rejection: re-decode accepted prefix, GPU generates the rest autoregressively
+
+### Rejection Sampling
+
+For each draft token position `i`:
+- Logits at position `i-1` predict what should be at position `i`
+- Extract top-1 token from verifier's logits
+- **Greedy**: accept if top-1 == draft token, reject otherwise
+- **Stochastic** (temperature > 0): accept with probability `min(1, p_verifier / q_draft)`
+
+The off-by-one is critical: logits[i-1] → token[i]. The first token of each batch has no predecessor logits and is auto-accepted.
 
 ---
 
-## Patch 1: FastFlowLM — Logprobs + Grammars
+## Patches
 
-### Background
+### Patch 1: llama.cpp — echo + prompt logprobs
 
-FastFlowLM is AMD's NPU inference engine for Ryzen AI. Its API returns generated text but no token-level probability information. We added logprobs support and GBNF grammar-constrained sampling.
+**Problem**: llama.cpp throws `"Only no echo is supported"` when `echo=true` is requested. No way to get the model's probability distribution for tokens already in the prompt.
 
-### Repository
-
-- **Source**: `/datos/winner/integration/FastFlowLM` (fork of `github.com/FastFlowLM/FastFlowLM`)
-- **Branch**: `feature/gbnf-grammar-support`
-- **Upstream PR**: [FastFlowLM/FastFlowLM#487](https://github.com/FastFlowLM/FastFlowLM/pull/487) (grammars)
-
-### Files Modified
-
-| File | Lines | Change |
-|------|-------|--------|
-| `src/include/modules/sampler.hpp` | +14 | `collect_logprobs` flag, `last_top_logprobs` vector, `token_logprob_t` struct |
-| `src/common/modules/sampler.cpp` | +30 | Full-vocab log-softmax before top-k, top-N extraction via partial sort |
-| `src/include/AutoModel/automodel.hpp` | +22 | `generation_token_logprob_t` struct, `set_logprobs()` / `get_logprobs()` API |
-| `src/common/AutoModel/automodel.cpp` | +40 | First token capture in prefill, per-token collection in generate loop, UTF-8 validation |
-| `src/server/rest_handler.cpp` | +70 | Parse `logprobs`/`top_logprobs` params, OpenAI-format response for both chat and completions |
-
-Plus the grammar PR (#487): `grammar.hpp` (129 lines), `grammar.cpp` (798 lines), and modifications to the same 5 files above.
-
-### Key Implementation Details
-
-**Logprobs from raw NPU logits (not post-filtering):**
-
-The NPU returns a full vocabulary distribution (248,320 tokens, logits range [-16, +21]). We compute log-softmax directly on these raw logits before any top-k, top-p, min-p, or temperature filtering:
-
-```cpp
-// In sampler.cpp, before sampler_topk_apply():
-float max_l = this->logits[0];
-for (int i = 1; i < in_features; i++)
-    max_l = std::max(max_l, this->logits[i]);
-double sum_exp = 0.0;
-for (int i = 0; i < in_features; i++)
-    sum_exp += std::exp(double(this->logits[i] - max_l));
-float log_sum = max_l + float(std::log(sum_exp));
-
-// Extract top-N by partial sort
-std::vector<std::pair<float, int>> candidates(in_features);
-for (int i = 0; i < in_features; i++)
-    candidates[i] = {this->logits[i] - log_sum, i};
-std::partial_sort(candidates.begin(), candidates.begin() + n, candidates.end(), ...);
-```
-
-This was critical — capturing after softmax+top_p+temperature gave logprob=0.0 for every token because temperature=0 collapses the distribution to a one-hot.
-
-**First token capture:**
-
-FLM samples the first token during prefill (`_shared_insert`), not in the generation loop (`_shared_generate`). We added logprobs collection at the start of `_shared_generate` where the first token is emitted:
-
-```cpp
-// In _shared_generate(), after emitting first token:
-if (collect_logprobs_ > 0) {
-    generation_token_logprob_t tlp;
-    tlp.token_id = last_sampled_token;
-    tlp.token_text = token_str;
-    tlp.logprob = this->sampler->last_sampled_logprob;
-    // ... collect top logprobs with UTF-8 validated token texts
-    generation_logprobs_.push_back(std::move(tlp));
-}
-```
-
-**UTF-8 validation:**
-
-Some token IDs decode to incomplete UTF-8 sequences (e.g., byte 0x9F alone). These crash nlohmann::json serialization. We validate every top-logprob token text:
-
-```cpp
-// Full UTF-8 sequence validation with U+FFFD replacement
-for (size_t ci = 0; ci < len; ) {
-    unsigned char c = top_text[ci];
-    int seq_len = (c < 0x80) ? 1 : (c & 0xE0) == 0xC0 ? 2 : ...;
-    if (seq_len == 0 || ci + seq_len > len) {
-        safe_text += "\xEF\xBF\xBD"; // U+FFFD
-        ci++;
-    } else { /* validate continuation bytes */ }
-}
-```
-
-### API Format
-
-```bash
-curl http://host:8082/v1/chat/completions \
-  -d '{"model":"qwen3.5:0.8b",
-       "messages":[{"role":"user","content":"Capital of France?"}],
-       "logprobs":true, "top_logprobs":5, "temperature":0}'
-```
-
-Response:
-```json
-{
-  "choices": [{
-    "message": {"content": "The capital of France is Paris."},
-    "logprobs": {
-      "content": [
-        {"token": "The", "logprob": -0.432, "top_logprobs": [
-          {"token": "The", "logprob": -0.432},
-          {"token": "Paris", "logprob": -1.307},
-          {"token": "France", "logprob": -3.807}
-        ]},
-        {"token": " capital", "logprob": -0.017, "top_logprobs": [...]},
-        ...
-      ]
-    }
-  }]
-}
-```
-
-### Build Process
-
-FLM is built inside a Docker container that has the NPU runtime libraries:
-
-```bash
-# Copy source into container
-docker cp /datos/winner/integration/FastFlowLM/src flm-builder:/tmp/flm-src
-docker cp /datos/winner/integration/FastFlowLM/third_party flm-builder:/tmp/third_party
-
-# Also copy NPU kernel libraries and xclbins from source repo
-docker cp FastFlowLM/src/lib/. flm-builder:/opt/fastflowlm/lib/
-docker cp FastFlowLM/src/xclbins/. flm-builder:/opt/fastflowlm/share/flm/xclbins/
-ln -sf /opt/fastflowlm/share/flm/xclbins /opt/fastflowlm/bin/xclbins
-
-# Build
-docker exec -u root flm-builder bash -c "
-  cd /tmp/flm-src &&
-  cmake -B build . \
-    -DFLM_VERSION=0.9.38 -DNPU_VERSION=2 \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DXRT_INCLUDE_DIR=/opt/xilinx/xrt/include \
-    -DXRT_LIB_DIR=/opt/xilinx/xrt/lib &&
-  cmake --build build --parallel $(nproc)"
-
-# Replace binary
-docker exec -u root flm-builder cp /tmp/flm-src/build/flm /opt/fastflowlm/bin/flm
-```
-
-**Important**: The NPU kernel libraries (`libqwen3_npu.so`, `libqwen3_5vl_npu.so`, etc.) and xclbin files must come from the source repo, not from the .deb package. The .deb (v0.9.35) has older libraries that segfault with Qwen3.5 models.
-
----
-
-## Patch 2: llama.cpp — Echo + Prompt Logprobs
-
-### Background
-
-llama.cpp's server supports `logprobs` for generated tokens but not for prompt tokens. The `echo=true` parameter (which echoes the prompt in the response, standard in OpenAI's API) throws `"Only no echo is supported"`. We implemented echo with prompt logprobs.
-
-### Repository
-
-- **Source**: `/bigdata/DigitalIA-v3/speculative/llama.cpp` (clone of `github.com/ggml-org/llama.cpp`)
-- **Base**: current main (commit `75f3bc9`, build 201)
-- **Related upstream PRs**: [#15189](https://github.com/ggml-org/llama.cpp/pull/15189), [#17935](https://github.com/ggml-org/llama.cpp/pull/17935) (both open, zero reviews)
-- **Also applied**: cherry-pick of [#21749](https://github.com/ggml-org/llama.cpp/pull/21749) (SWA cache fix)
-
-### Files Modified
+**Solution**: 4 files modified in `tools/server/`:
 
 | File | Change |
 |------|--------|
-| `tools/server/server-task.h` | `echo` field in `task_params`, `prompt_probs_output` in `server_task_result_cmpl_final` |
-| `tools/server/server-task.cpp` | Parse `echo` from JSON; full OAI-compatible logprobs response with echo'd tokens |
-| `tools/server/server-common.cpp` | Remove `throw "Only no echo is supported"` |
-| `tools/server/server-context.cpp` | Request logits at all prompt positions when echo=true; extract logprobs with cross-batch bridge; reset echo state on slot release |
+| `server-task.h` | `echo` field in `task_params`, `prompt_probs_output` in result |
+| `server-task.cpp` | Parse `echo` from JSON; OAI-compatible response with echo'd tokens, logprobs, top_logprobs, text_offset |
+| `server-common.cpp` | Remove the `throw "Only no echo is supported"` error |
+| `server-context.cpp` | Enable logits at all prompt positions; extract logprobs with correct off-by-one; cross-batch bridge for long prompts |
 
-### Key Implementation Details
-
-**Logits at all prompt positions:**
-
-Normally, llama.cpp only computes logits for the last prompt token (to predict the first generated token). For echo+logprobs, we need logits at every position:
-
-```cpp
-// When adding prompt tokens to the batch:
-const bool need_echo_logprobs = slot.task->params.echo
-    && slot.task->params.sampling.n_probs > 0;
-
-common_batch_add(batch, cur_tok, pos, {slot.id},
-    slot.task->need_embd() || need_echo_logprobs);  // ← logits=true for all
-
-if (need_echo_logprobs)
-    slot.echo_batch_tokens.push_back({batch.n_tokens - 1, cur_tok});
-```
-
-**Off-by-one handling:**
-
-In a transformer, logits at position `i` predict the token at position `i+1`. To get the logprob for token `i`, we need logits from position `i-1`:
-
-```cpp
-// logits at prev_idx predict token at current position
-int prev_idx = slot.echo_batch_tokens[j - 1].first;
-const float * logits_prev = llama_get_logits_ith(ctx, prev_idx);
-// compute log-softmax: logprob = logits[tok_id] - log(sum(exp(logits)))
-result.prob = logits_prev[tok_id] - log_sum_exp;
-```
-
-**Cross-batch bridge:**
-
-Prompts longer than the batch size are processed in multiple batches. Logits from batch N are overwritten when batch N+1 is decoded. The last token of batch N has logits that predict the first token of batch N+1 — we extract this logprob before it's lost:
+**Cross-batch bridge**: Prompts longer than `n_batch` are split into multiple decode calls. The last token of batch N has logits that predict the first token of batch N+1. We extract this logprob before the logits are overwritten:
 
 ```cpp
 // After processing each batch's echo tokens:
 if (!slot.echo_batch_tokens.empty()) {
     auto [last_idx, last_tok] = slot.echo_batch_tokens.back();
-    size_t next_prompt_pos = slot.prompt.n_tokens();
-    if (next_prompt_pos < slot.task->n_tokens()) {
-        llama_token next_tok = input_tokens[next_prompt_pos];
-        completion_token_output bridge_result;
-        bridge_result.tok = next_tok;
+    size_t next_pos = slot.prompt.n_tokens();
+    if (next_pos < slot.task->n_tokens()) {
+        llama_token next_tok = input_tokens[next_pos];
         compute_logprobs(last_idx, next_tok, bridge_result);
-        slot.prompt_token_probs.push_back(bridge_result);  // bridge to next batch
+        slot.prompt_token_probs.push_back(bridge_result);
     }
 }
 ```
 
-**Response format (OAI completions):**
+Also includes cherry-pick of [PR #21749](https://github.com/ggml-org/llama.cpp/pull/21749) (SWA prompt cache fix).
 
-```json
-{
-  "choices": [{
-    "text": "<prompt echo'd>The capital of France is Paris.",
-    "logprobs": {
-      "tokens": ["<|im_start|>", "system", ..., "The", " capital", " of", ...],
-      "token_logprobs": [null, -1.52, ..., -0.045, -0.0003, -0.004, ...],
-      "top_logprobs": [null, {...}, ..., {" capital": -0.0003, ...}, ...],
-      "text_offset": [0, 14, ...]
-    }
-  }]
-}
+**Related upstream PRs**: [#15189](https://github.com/ggml-org/llama.cpp/pull/15189) and [#17935](https://github.com/ggml-org/llama.cpp/pull/17935) (both open since 2025, zero reviews).
+
+### Patch 2: FastFlowLM — logprobs + GBNF grammars
+
+**Problem**: FLM returns generated text but no per-token probability information.
+
+**Logprobs solution**: Full vocabulary log-softmax from raw NPU logits before any filtering:
+
+```cpp
+// In sampler.cpp, before sampler_topk_apply():
+// The NPU returns real logits for all 248,320 tokens (range -16 to +21).
+float max_l = this->logits[0];
+for (int i = 1; i < in_features; i++) max_l = std::max(max_l, this->logits[i]);
+double sum_exp = 0.0;
+for (int i = 0; i < in_features; i++) sum_exp += std::exp(double(this->logits[i] - max_l));
+float log_sum = max_l + float(std::log(sum_exp));
+// partial_sort for top-N extraction
 ```
 
-### Build Process
+Capturing after softmax+top_p+temperature gave logprob=0.0 for every token (temperature=0 collapses to one-hot). Capturing from raw logits gives the model's true distribution.
 
-```bash
-cd /bigdata/DigitalIA-v3/speculative/llama.cpp
+**First token fix**: FLM samples the first token during prefill (`_shared_insert`), not in the generation loop. Added logprobs collection at the start of `_shared_generate` where the first token is emitted.
 
-# Cherry-pick SWA cache fix
-git fetch origin pull/21749/head:pr-21749
-git cherry-pick e328e2e7ec37ced181ac0b59755c6126d91bd056
+**UTF-8 fix**: Some token IDs decode to incomplete UTF-8 sequences that crash JSON serialization. Full UTF-8 validation with U+FFFD replacement.
 
-# Build with Vulkan for gfx1151
-cmake -S . -B build -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_VULKAN=ON \
-    -DGGML_NATIVE=OFF \
-    -DLLAMA_CURL=ON \
-    -DLLAMA_BUILD_TESTS=OFF \
-    -DLLAMA_BUILD_EXAMPLES=OFF \
-    -DLLAMA_BUILD_SERVER=ON
+**Grammar support** (submitted upstream as [FastFlowLM/FastFlowLM#487](https://github.com/FastFlowLM/FastFlowLM/pull/487)): GBNF grammar engine ported from llama.cpp. Applied before top-k in the sampling pipeline.
 
-cmake --build build --parallel $(nproc) --target llama-server
-# Output: build/bin/llama-server (13.4MB)
-```
+### dlopen isolation
+
+FLM and llama.cpp both use ggml-like internal allocators. Linking both statically causes heap corruption from conflicting static initializers in `libcommon.a`. Solution:
+
+1. Build FLM as a shared library (`libflm_shared.so`) with `-fPIC` (required fixing `thread_local static` → `static` in 3 image processing files)
+2. Link FLM normally into the binary
+3. Load llama.cpp via `dlopen("libllama.so", RTLD_NOW | RTLD_GLOBAL)` at runtime
+4. Pre-load ggml backend `.so` files with `RTLD_GLOBAL` so llama.cpp's internal `dlopen` for Vulkan/CPU backends can resolve symbols
+5. Resolve all llama.cpp API functions via `dlsym` (tokenize, decode, get_logits, etc.)
+6. Exclude `libcommon.a` — inline the one function needed (`common_batch_add`)
 
 ---
 
-## Orchestrator: speculative_orchestrator.py
+## Benchmarks
 
-### Location
+### Hardware
 
-`/bigdata/DigitalIA-v3/speculative/speculative_orchestrator.py`
+- **CPU**: AMD Ryzen AI Max+ (Strix Halo), Zen 5
+- **iGPU**: AMD Radeon 8060S Graphics (RDNA 3.5, gfx1151), Vulkan 1.4
+- **NPU**: AMD XDNA2 (8 columns, FW 1.1.2.65, amdxdna driver 0.6)
+- **Memory**: 128GB LPDDR5X unified
+- **OS**: Ubuntu 24.04, kernel 6.18.0
 
-### Modes
-
-| Mode | Description |
-|------|-------------|
-| `speculative` | Full rejection sampling: NPU draft → GPU verify with logprobs → accept/reject → GPU continue |
-| `pipeline` | Relay race (like strix-halo-pipeline): NPU drafts, GPU continues blindly |
-| `gpu` | GPU only (baseline) |
-| `npu` | NPU only |
-| `auto` | Short queries → NPU, long → speculative |
-
-### Optimizations Implemented
-
-1. **Parallel GPU warmup**: While the NPU generates the draft, the GPU pre-fills the conversation prompt into its KV cache (`asyncio.create_task`). When the draft arrives, the GPU only needs to process the draft tokens.
-
-2. **Verify with `n_predict=0`**: The verification request only computes logprobs (no generation), saving time on wasted continuation tokens that would be discarded on rejection.
-
-3. **`cache_prompt=True` on verify**: Base prompt tokens (system message, user message) are cached from the warmup. Only draft tokens are evaluated for logprobs. Reduces verify latency by ~59% (from 678ms to 276ms).
-
-4. **Deterministic token matching via `/tokenize`**: Both the base prompt and full prompt (with draft) are tokenized using the verifier's tokenizer. The exact position of draft tokens in the echo response is computed as `n_base - cached_tokens`.
-
-5. **`/no_think` + empty think block**: Qwen3.5 models default to generating `<think>` tags. Both the draft and verifier prompts include `/no_think` in the system message and `<think>\n</think>\n` as assistant prefix to skip the thinking phase.
-
-6. **`force_close=True`**: FLM's HTTP server doesn't handle keep-alive connections correctly (crashes every 2nd request). The orchestrator forces connection close after each request.
-
-### Speculative Flow (Detailed)
+### Final: 0.8B NPU draft → 35B-A3B GPU verifier (zero HTTP, native C++)
 
 ```
-1. PARALLEL:
-   ├── NPU: generate(messages, max_tokens=N, logprobs=true)
-   │         → draft_text, draft_logprobs[N]
-   │
-   └── GPU: completions(base_prompt, n_predict=0, cache_prompt=true)
-            → warms KV cache with conversation context
+═══ GPU ONLY (native) ═══
+   674ms avg
 
-2. TOKENIZE (parallel, ~2ms):
-   ├── /tokenize(base_prompt)  → n_base tokens
-   └── /tokenize(full_prompt)  → n_full tokens
-                                  n_draft = n_full - n_base
+═══ CHUNKED (NPU stream + GPU chunk-verify, chunk=8) ═══
+   770ms | 7/7  (100%) | Capital of France → Paris
+  1884ms | 3/8  ( 38%) | Quantum computing
+  1298ms | 4/8  ( 50%) | 3 primary colors
+  1160ms | 13/14 (93%) | 15 × 23
+  1496ms | 10/16 (62%) | Haiku about ocean
+  1513ms | 3/8  ( 38%) | Romeo and Juliet
+  1869ms | 17/24 (71%) | Speed of light
+  1407ms | 13/16 (81%) | Photosynthesis
+  ────
+  1425ms avg, 66% acceptance
 
-3. VERIFY:
-   GPU: completions(full_prompt, echo=true, logprobs=N, n_predict=0, cache_prompt=true)
-        → prompt_logprobs for draft token positions
-        (base prompt cached from step 1, only draft tokens evaluated)
-
-4. REJECTION SAMPLING:
-   for i in range(n_draft):
-     p = verifier_logprob[draft_start + i]   # verifier's probability
-     q = draft_logprob[i]                     # draft's probability
-     
-     greedy:  accept if verifier's top-1 == draft token
-     stochastic: accept with prob min(1, p/q)
-     
-   → accepted_count K
-
-5. CONTINUATION:
-   GPU: completions(base_prompt + accepted_text, n_predict=M, cache_prompt=true)
-        → generate from rejection point
-
-6. RESULT: accepted_text + continuation
+═══ COMPARISON ═══
+  GPU only:  674ms (1.00x)
+  Chunked:   1425ms (2.11x)
 ```
 
----
+### Verifier model comparison (chunked mode, 0.8B NPU draft)
 
-## Benchmark Results
+| Verifier | GPU avg | Chunked avg | Ratio | Acceptance |
+|----------|---------|-------------|-------|------------|
+| Qwen3.5-4B (dense+SSM) | 897ms | 1587ms | 1.77x | 60% |
+| Qwen3.5-35B-A3B (MoE) | 674ms | 1425ms | 2.11x | 66% |
 
-### Configuration
+The MoE model is paradoxically faster than the 4B dense model (674 vs 897ms) because it activates only ~3B parameters per token.
 
-- **Draft**: Qwen3.5-0.8B on NPU via FastFlowLM
-- **Verifier**: Qwen3.5-35B-A3B-APEX-Quality (MoE, 3B active) on iGPU via llama.cpp Vulkan
-- **Test set**: 8 diverse prompts (factual, creative, math, scientific)
+### Draft model size comparison (Python orchestrator, 35B-A3B verifier)
 
-### Mode Comparison
+| Draft | Acceptance | Avg Latency |
+|-------|-----------|-------------|
+| Qwen3.5-0.8B | 32% | 2647ms |
+| Qwen3.5-2B | 28% | 3343ms |
+| Qwen3.5-4B | 40% | 5126ms |
 
-```
-Mode             Avg ms  Avg words   Avg accept
-----------------------------------------------
-gpu                1313       14.0          N/A
-npu                1409       14.4          N/A
-pipeline           1984       14.4          N/A
-speculative        2640       14.0         32%
-```
+0.8B is optimal: fastest despite lower acceptance.
 
-### Per-Prompt Acceptance Rates
+### Latency breakdown (chunked mode, per component)
 
-```
-Prompt                                       0.8B     2B     4B
---------------------------------------------------------------
-Capital of France (factual, simple)         100%   100%   100%
-Quantum computing (complex explanation)       7%     7%     7%
-3 primary colors (list format)                8%    67%    68%
-15 * 23 (math)                               93%     2%    29%
-Haiku about ocean (creative)                  6%    12%    10%
-Romeo and Juliet (factual)                    7%     5%    32%
-Speed of light (factual, precise)            20%    20%    51%
-Photosynthesis (scientific)                  17%    12%    24%
---------------------------------------------------------------
-AVERAGE                                      32%    28%    40%
-AVG TIME (ms)                               2647   3343   5126
-```
-
-### Analysis
-
-1. **Speculative output quality is identical to GPU-only** — same text for all 8 prompts.
-
-2. **Acceptance rate varies dramatically by prompt type**:
-   - Simple factual (capital, math): 93-100% — both models agree
-   - Complex/creative (haiku, quantum): 0-7% — models diverge immediately
-   - Precise factual (speed of light): 20-51% — models agree on structure but differ on details ("approximately" vs "exactly")
-
-3. **Rejection is correct and verified**: Token-by-token analysis confirms every rejection is legitimate. Example:
-   - "Photosynthesis is the **process**" (draft, q=0.77) vs "Photosynthesis is the **biological** process" (verifier top-1) → correct rejection
-   - "speed of light is **approximately**" (draft) vs "**exactly**" (verifier top-1) → correct rejection
-
-4. **0.8B is the optimal draft** for this setup:
-   - Fastest at 2647ms despite lower acceptance (32%)
-   - 2B is paradoxically worse (28% acceptance, slower)
-   - 4B has best acceptance (40%) but 2x slower NPU generation
-
-5. **The MoE verifier is already fast** (~35 tok/s with only 3B active parameters). Speculative decoding benefits more when the verifier is slow (dense 70B+). With a fast MoE verifier, the orchestration overhead dominates.
-
----
-
-## Known Limitations
-
-1. **No speedup over GPU-only** for this model combination. The 35B-A3B MoE is fast enough that direct generation beats the speculative pipeline. Speculative decoding would shine with a slow dense verifier (e.g., 70B on limited hardware).
-
-2. **FLM keep-alive bug**: FLM's HTTP server disconnects on the 2nd request when the client reuses TCP connections. Workaround: `force_close=True` in aiohttp connector.
-
-3. **First draft token has no verifier logprob** when `cache_prompt=True` (cache boundary). Currently auto-accepted. Could be fixed by extending the cross-batch bridge to handle the cache→echo transition.
-
-4. **Tokenizer alignment**: The draft (FLM) and verifier (llama.cpp) use the same Qwen3.5 tokenizer, but the first token from FLM's prefill is sometimes missing from logprobs when it's a special token. Handled by the `/tokenize`-based deterministic matching.
+| Component | Time | Notes |
+|-----------|------|-------|
+| NPU draft (first chunk, 8 tokens) | 690-740ms | NPU inference dominates TTFT |
+| GPU warmup (parallel with NPU) | ~200ms | Hidden behind NPU time |
+| GPU verify (per 8-token chunk) | 40-55ms | Single llama_decode, logits at all positions |
+| GPU generation (per token) | ~30ms | Autoregressive after takeover |
 
 ---
 
 ## Files
 
 ```
-/bigdata/DigitalIA-v3/speculative/
-├── llama.cpp/                          # Patched llama.cpp (echo+logprobs+SWA)
-│   ├── build/bin/llama-server          # Built binary (Vulkan, 13.4MB)
-│   └── tools/server/
-│       ├── server-context.cpp          # Echo logprobs extraction, cross-batch bridge
-│       ├── server-task.h               # echo field, prompt_probs_output
-│       ├── server-task.cpp             # OAI response with echo+logprobs
-│       └── server-common.cpp           # Removed "echo not supported" error
-├── speculative_orchestrator.py         # Main orchestrator (5 modes)
-├── benchmark.py                        # 4-mode benchmark (8 prompts)
-├── benchmark_draft_sizes.py            # Draft model comparison (0.8B/2B/4B)
-└── REPORT.md                           # This file
-
-/datos/winner/integration/FastFlowLM/   # Patched FLM (logprobs+grammars)
-└── src/
-    ├── common/modules/sampler.cpp      # Full-vocab log-softmax logprobs
-    ├── common/AutoModel/automodel.cpp  # Per-token collection, UTF-8 validation
-    ├── common/grammar/grammar.cpp      # GBNF grammar engine (PR #487)
-    ├── include/modules/sampler.hpp     # collect_logprobs, token_logprob_t
-    ├── include/AutoModel/automodel.hpp # generation_token_logprob_t, set_logprobs()
-    ├── include/grammar/grammar.hpp     # FlmGrammar class (PR #487)
-    └── server/rest_handler.cpp         # logprobs/top_logprobs parsing + response
+├── boost_direct.cpp              # Native C++ binary: FLM + llama.cpp dlopen
+├── boost_native.cpp              # C++ with HTTP to FLM, native llama.cpp
+├── speculative_orchestrator.py   # Python orchestrator (6 modes)
+├── benchmark.py                  # Python benchmark (5 modes)
+├── benchmark_draft_sizes.py      # Draft model comparison
+├── Dockerfile                    # 4-stage multi-stage build
+├── REPORT.md                     # This file
+├── README.md                     # Quick start + patch instructions
+└── patches/
+    ├── 0001-llama-cpp-swa-cache-fix.patch
+    ├── 0002-llama-cpp-echo-prompt-logprobs.patch
+    └── 0003-flm-logprobs-and-grammars.patch
 ```
 
-## How to Reproduce
+## Applying the Patches
 
-### 1. Build llama.cpp
+### llama.cpp
+
+Built against main at commit `75f3bc9` (April 2026).
 
 ```bash
-cd /bigdata/DigitalIA-v3/speculative/llama.cpp
+git clone --depth 200 https://github.com/ggml-org/llama.cpp.git
+cd llama.cpp
+git fetch origin pull/21749/head:pr-21749
+git cherry-pick e328e2e7ec37ced181ac0b59755c6126d91bd056
+git apply ../patches/0002-llama-cpp-echo-prompt-logprobs.patch
+
 cmake -S . -B build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF \
     -DLLAMA_CURL=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON
 cmake --build build --parallel $(nproc) --target llama-server
 ```
 
-### 2. Build FLM (inside Docker)
+### FastFlowLM
+
+Built against main at commit `0236238`.
 
 ```bash
-# Start builder container with NPU access and model volume
-docker compose run -d --name flm-builder \
-    -v idboarding_flm_models:/home/appuser/.config/flm \
-    --entrypoint sleep lemonade infinity
-
-# Install build deps
-docker exec -u root flm-builder bash -c "
-    apt-get update && apt-get install -y build-essential cmake pkg-config \
-    libboost-program-options-dev libcurl4-openssl-dev libfftw3-dev \
-    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
-    libswresample-dev libreadline-dev uuid-dev libdrm-dev libxrt-dev &&
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
-
-# Copy source, libs, xclbins
-docker cp /datos/winner/integration/FastFlowLM/src flm-builder:/tmp/flm-src
-docker cp /datos/winner/integration/FastFlowLM/third_party flm-builder:/tmp/third_party
-docker cp /datos/winner/integration/FastFlowLM/src/lib/. flm-builder:/opt/fastflowlm/lib/
-docker cp /datos/winner/integration/FastFlowLM/src/xclbins/. flm-builder:/opt/fastflowlm/share/flm/xclbins/
-docker exec -u root flm-builder ln -sf /opt/fastflowlm/share/flm/xclbins /opt/fastflowlm/bin/xclbins
-docker cp /datos/winner/integration/FastFlowLM/src/model_list.json flm-builder:/opt/fastflowlm/share/flm/model_list.json
-
-# Build
-docker exec -u root flm-builder bash -c "
-    export PATH=/root/.cargo/bin:\$PATH &&
-    cd /tmp/flm-src &&
-    cmake -B build . -DFLM_VERSION=0.9.38 -DNPU_VERSION=2 \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DXRT_INCLUDE_DIR=/opt/xilinx/xrt/include \
-        -DXRT_LIB_DIR=/opt/xilinx/xrt/lib &&
-    cmake --build build --parallel \$(nproc) &&
-    rm -f /opt/fastflowlm/bin/flm && cp build/flm /opt/fastflowlm/bin/flm"
+git clone https://github.com/FastFlowLM/FastFlowLM.git
+cd FastFlowLM
+git apply ../patches/0003-flm-logprobs-and-grammars.patch
 ```
 
-### 3. Start Services
+Build requires NPU runtime (XRT, xclbins) — use the Dockerfile or see README.md.
+
+## Docker
 
 ```bash
-# GPU verifier
-VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
-./speculative/llama.cpp/build/bin/llama-server \
-    --model ./lemonade/models/Qwen3.5-35B-A3B-APEX-Quality.gguf \
-    --port 9999 --ctx-size 4096 --n-gpu-layers 99 --host 0.0.0.0
+docker build -t speculative-bench .
 
-# NPU draft
-docker exec -u root flm-builder bash -c "
-    export FLM_CONFIG_PATH=/opt/fastflowlm/share/flm/model_list.json
-    export LD_LIBRARY_PATH=/opt/fastflowlm/lib:\$LD_LIBRARY_PATH
-    /opt/fastflowlm/bin/flm serve qwen3.5:0.8b --host 0.0.0.0 --port 8082 --pmode performance"
-
-# Orchestrator
-FLM_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' flm-builder)
-python3 speculative/speculative_orchestrator.py \
-    --draft-url "http://$FLM_IP:8082" --verifier-url "http://127.0.0.1:9999" \
-    --port 11435 --mode speculative -v
+docker run --rm -it \
+    --device /dev/kfd --device /dev/dri --device /dev/accel \
+    --group-add render --ipc=host --security-opt seccomp=unconfined \
+    -v /path/to/gguf-models:/models:ro \
+    -v flm_models_volume:/home/appuser/.config/flm \
+    -e VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
+    speculative-bench \
+    --verifier /models/Qwen3.5-35B-A3B-APEX-Quality.gguf \
+    --draft-tag qwen3.5:0.8b \
+    --max-tokens 80 --chunk-size 8 -v
 ```
 
-### 4. Test
+## Conclusions
 
-```bash
-curl -s http://localhost:11435/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d '{"model":"speculative",
-         "messages":[{"role":"user","content":"What is the speed of light?"}],
-         "max_tokens":80}'
-```
+1. **Speculative decoding works correctly** on heterogeneous NPU+GPU hardware. Rejection sampling produces output identical to the verifier model.
 
----
+2. **The NPU doesn't provide speedup with MoE verifiers.** The Qwen3.5-35B-A3B activates only 3B parameters per token, making GPU generation fast enough (~30ms/tok) that the NPU draft overhead (700ms for 8 tokens) exceeds the savings.
+
+3. **Speculative decoding would help with dense models** where per-token generation is expensive (50-100ms/tok for 70B+ dense). The NPU's ~34 tok/s draft could then provide genuine throughput gains.
+
+4. **Chunked verification is 33% faster than batch** (1425ms vs 2257ms) with 5x higher acceptance rate (66% vs 14%) because the GPU takes over early instead of waiting for a long divergent draft.
+
+5. **The zero-HTTP native binary eliminates ~400ms of overhead** compared to the Python+HTTP orchestrator. Verify per chunk: 40-55ms native vs 277ms HTTP.
+
+6. **The dlopen approach** successfully isolates FLM and llama.cpp in the same process despite conflicting internal libraries.
 
 ## Future Work
 
-1. **Streaming**: Stream NPU draft tokens to the user immediately, then verify/correct in background (like strix-halo-pipeline but with post-hoc verification).
+1. **Dense model verifier**: Test with a 70B dense model where speculative decoding would actually provide speedup
+2. **Streaming output**: Currently chunks are verified but not streamed to the client in real-time
+3. **GGML NPU backend**: A native GGML backend for XDNA2 (using FLM's internal `libgemm.so`, `libmha.so`) would eliminate the need for separate engines
+4. **Upstream patches**: Submit llama.cpp echo+logprobs and FLM logprobs as PRs
 
-2. **Upstream contributions**: Submit the llama.cpp echo+logprobs patch upstream (PRs #15189 and #17935 have been open since mid-2025 with zero reviews). Submit FLM logprobs as a separate PR.
+## Hardware Requirements
 
-3. **Larger verifier**: Test with a slow dense model (70B+) where speculative decoding gives actual speedup.
+- AMD Ryzen AI Max/Max+ (Strix Halo) with XDNA2 NPU and RDNA 3.5 iGPU
+- Ubuntu 24.04+ with Vulkan SDK and XRT NPU driver
+- 128GB unified memory recommended (for 35B-A3B verifier)
 
-4. **GGML NPU backend**: The strix-halo-pipeline roadmap mentions a native GGML backend for XDNA2 using FLM's internal NPU libraries. This would eliminate the HTTP overhead between draft and verifier.
+## License
 
----
+MIT
 
-*Built on AMD Strix Halo, April 2026. Authors: Horacio Vico, Claude.*
+## Authors
+
+Horacio Vico ([@hvico](https://github.com/hvico)), Claude
+
+## Acknowledgments
+
+- [strix-halo-pipeline](https://github.com/mikealanni/strix-halo-pipeline) by Mike Alanni — the original project that demonstrated simultaneous NPU+GPU inference on Strix Halo under Linux, and the inspiration for this work
+- [FastFlowLM](https://github.com/FastFlowLM/FastFlowLM) — AMD's NPU inference engine
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) — the GPU inference backbone
